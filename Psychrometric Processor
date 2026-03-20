@@ -1,0 +1,539 @@
+# -*- coding: utf-8 -*-
+"""
+Psychro Processor (DL-driven, faster)
+
+
+import argparse, re, sys, datetime, csv
+from pathlib import Path
+from typing import Optional, Dict, List, Tuple
+from bisect import bisect_left
+
+from openpyxl import load_workbook, Workbook
+from openpyxl.utils import get_column_letter
+from openpyxl.utils.datetime import from_excel as excel_serial_to_dt
+
+
+# ----------------------------
+# Datetime helpers
+# ----------------------------
+DT_PATTERNS = [
+    "%Y-%m-%d %H:%M:%S","%Y/%m/%d %H:%M:%S","%d/%m/%Y %H:%M:%S","%m/%d/%Y %H:%M:%S",
+    "%Y-%m-%d %H:%M","%Y/%m/%d %H:%M","%d/%m/%Y %H:%M","%m/%d/%Y %H:%M",
+    "%d-%m-%Y %H:%M:%S","%d-%m-%Y %H:%M"
+]
+
+def to_datetime(val) -> Optional[datetime.datetime]:
+    if val is None:
+        return None
+    if isinstance(val, datetime.datetime):
+        return val
+    if isinstance(val, datetime.date):
+        return datetime.datetime(val.year, val.month, val.day)
+    if isinstance(val, (int, float)):
+        try:
+            return excel_serial_to_dt(val)
+        except Exception:
+            return None
+    if isinstance(val, str):
+        s = val.strip()
+        for p in DT_PATTERNS:
+            try:
+                return datetime.datetime.strptime(s, p)
+            except Exception:
+                pass
+    return None
+
+def dt_key_minute(dt: Optional[datetime.datetime]) -> Optional[str]:
+    if not dt:
+        return None
+    return dt.replace(second=0, microsecond=0).strftime("%Y-%m-%d %H:%M")
+
+def parse_key_to_dt(key: str) -> datetime.datetime:
+    return datetime.datetime.strptime(key, "%Y-%m-%d %H:%M")
+
+
+# ----------------------------
+# DL + header detection helpers
+# ----------------------------
+def parse_dl_cell(val) -> Optional[int]:
+    """
+    Parse DL from row dl_row cell.
+    Accepts: 'DL 21', 'DL21', 'dl21', 'dl-021', 'DL_21', etc.
+    """
+    if val is None:
+        return None
+    s = str(val).strip()
+    m = re.search(r'\bdl[\s\-_]*0*(\d+)\b', s, flags=re.I)
+    return int(m.group(1)) if m else None
+
+
+def is_rh_header(h: str) -> bool:
+    """
+    RH header detection:
+    - Contains '%' OR contains 'RH' (any case)
+    - OR ends with 'rh' (e.g., 'EARH', 'FARH', 'RoomRH', '..._rh')
+    """
+    if not isinstance(h, str):
+        return False
+
+    s = h.strip()
+    sl = s.lower()
+
+    if "%" in sl:
+        return True
+
+    # contains standalone RH (word boundary)
+    if re.search(r'\brh\b', sl):
+        return True
+
+    # ends with rh (covers EARH/FARH/RoomRH etc.)
+    if re.search(r'rh\s*$', sl):
+        return True
+
+    # also accept underscore endings like "..._rh"
+    if re.search(r'_rh\s*$', sl):
+        return True
+
+    return False
+
+
+def is_t_header(h: str) -> bool:
+    """
+    Temperature header detection:
+    - Contains '°C' (degree symbol + C)
+    - OR contains standalone 'T' (any case) like '... T, °C'
+    - OR ends with 't' or 'T' (e.g., 'EAT', 'FAT', 'SupplyT', '..._t')
+    """
+
+    if not isinstance(h, str):
+        return False
+
+    s = h.strip()
+    sl = s.lower()
+
+    # block obvious non-temperature headers
+    if re.search(r'kw/rt|rt\b|kwh|power|motor|heater|compressor', sl):
+        return False
+
+    # any form of degree C
+    if "°c" in sl or "degc" in sl:
+        return True
+
+    # standalone 't' token
+    if re.search(r'\bt\b', sl):
+        return True
+
+    # ends with t (covers EAT/FAT/SupplyT etc.)
+    if re.search(r't\s*$', sl):
+        return True
+
+    # also accept underscore endings like "..._t"
+    if re.search(r'_t\s*$', sl):
+        return True
+
+    return False
+
+
+
+def score_rh(header: str) -> int:
+    s = 0
+    if re.search(r"\bEARH(_Treated)?\b", header, re.I): s += 50
+    if re.search(r"\bFARH\b", header, re.I):           s += 40
+    if re.search(r"\bRH\b", header, re.I):             s += 20
+    if "treated" in header.lower():                    s += 5
+    return s
+
+def score_t(header: str) -> int:
+    s = 0
+    if re.search(r"\bEAT(_Treated)?\b", header, re.I): s += 50
+    if re.search(r"\bFAT\b", header, re.I):           s += 40
+    if re.search(r"\bT\b", header, re.I):             s += 20
+    if "treated" in header.lower():                   s += 5
+    return s
+
+
+# ----------------------------
+# Pressure unit helpers
+# ----------------------------
+def detect_pressure_unit(header: str) -> str:
+    """
+    Return canonical unit id: 'kpa','hpa','mbar','bar','pa'
+    Default to hPa if unit not shown (matches your RD sheets).
+    """
+    h = header.lower() if isinstance(header, str) else ""
+    if "kpa" in h:  return "kpa"
+    if "hpa" in h:  return "hpa"
+    if "mbar" in h: return "mbar"
+    if re.search(r"\bbar\b", h): return "bar"
+    if re.search(r"\bpa\b", h) and "kpa" not in h: return "pa"
+    return "hpa"
+
+def convert_pressure_to_kpa(value, unit: str) -> Optional[float]:
+    try:
+        v = float(value)
+    except Exception:
+        return None
+    if unit == "kpa":  return v
+    if unit == "hpa":  return v * 0.1
+    if unit == "mbar": return v * 0.1
+    if unit == "bar":  return v * 100.0
+    if unit == "pa":   return v / 1000.0
+    return v
+
+
+# ----------------------------
+# RD sheet / header row detection
+# ----------------------------
+def autodetect_rd_header_row(sws, max_scan_rows: int = 60) -> Optional[int]:
+    """Find row containing 'Date and Time' OR both 'Date' and 'Time'."""
+    for r in range(1, max_scan_rows + 1):
+        vals = list(next(sws.iter_rows(min_row=r, max_row=r, values_only=True)))
+        low = [(str(v).strip().lower() if v is not None else "") for v in vals]
+        has_dt = any("date and time" in v for v in low)
+        has_date = any(v == "date" for v in low)
+        has_time = any(v == "time" for v in low)
+        if has_dt or (has_date and has_time):
+            return r
+    return None
+
+def match_rd_sheet(sheetnames: List[str], dl: int) -> Optional[str]:
+    """Match any sheet containing RD-DL<dl> allowing extra text."""
+    rx = re.compile(rf'rd[\s\-_]*dl[\s\-_]*0*{dl}(?!\d)', re.I)
+    cands = [s for s in sheetnames if rx.search(s)]
+    if not cands:
+        return None
+    cands.sort(key=lambda x: (len(x), x.lower()))
+    return cands[0]
+
+
+# ----------------------------
+# Pressure time linking (FAST)
+# ----------------------------
+def find_pressure_for_time_fast(pmap: Dict[str, float],
+                                keys_sorted: List[str],
+                                dts_sorted: List[datetime.datetime],
+                                target_dt: Optional[datetime.datetime],
+                                tolerance_min: int) -> Optional[float]:
+    """
+    Faster: dts_sorted is precomputed ONCE per DL.
+    """
+    if not target_dt or not keys_sorted or not dts_sorted:
+        return None
+
+    # exact match by minute key
+    target_key = target_dt.strftime("%Y-%m-%d %H:%M")
+    if target_key in pmap:
+        return pmap[target_key]
+
+    i = bisect_left(dts_sorted, target_dt)
+
+    candidates = []
+    if i < len(dts_sorted): candidates.append(dts_sorted[i])
+    if i > 0:               candidates.append(dts_sorted[i - 1])
+
+    best = None
+    best_diff = datetime.timedelta(days=999)
+    tol = datetime.timedelta(minutes=tolerance_min)
+
+    for c in candidates:
+        diff = abs(c - target_dt)
+        if diff <= tol and diff < best_diff:
+            best = c
+            best_diff = diff
+
+    if best:
+        return pmap[best.strftime("%Y-%m-%d %H:%M")]
+
+    # carry-forward after first RD time
+    first_dt = dts_sorted[0]
+    if target_dt <= first_dt:
+        return None
+    j = bisect_left(dts_sorted, target_dt) - 1
+    if j >= 0:
+        return pmap[dts_sorted[j].strftime("%Y-%m-%d %H:%M")]
+    return None
+
+
+# ----------------------------
+# Save workbook safely
+# ----------------------------
+def safe_save_workbook(wb: Workbook, out_path: Path) -> Path:
+    out_path = Path(out_path)
+    for i in range(0, 50):
+        try_path = out_path if i == 0 else out_path.with_name(f"{out_path.stem}_v{i+1}{out_path.suffix}")
+        try:
+            wb.save(try_path)
+            return try_path
+        except PermissionError:
+            continue
+    raise PermissionError(f"Could not save (file locked). Close Excel and try again: {out_path}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--src', required=True)
+    ap.add_argument('--sheet', default='Consolidated')
+    ap.add_argument('--dl_row', type=int, default=6)
+    ap.add_argument('--header_row', type=int, default=7)
+    ap.add_argument('--out_dir', required=True)
+    ap.add_argument('--press_tolerance_min', type=int, default=5)
+    ap.add_argument('--progress_every', type=int, default=2000)
+    args = ap.parse_args()
+
+    src = Path(args.src)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    wb = load_workbook(src, data_only=True, read_only=True)
+    if args.sheet not in wb.sheetnames:
+        raise SystemExit(f"Sheet '{args.sheet}' not found. Available: {wb.sheetnames}")
+    ws = wb[args.sheet]
+
+    dl_row_vals = list(next(ws.iter_rows(min_row=args.dl_row, max_row=args.dl_row, values_only=True)))
+    headers = list(next(ws.iter_rows(min_row=args.header_row, max_row=args.header_row, values_only=True)))
+
+    # Identify datetime columns in Consolidated
+    dt_col = date_col = time_col = None
+    for i, h in enumerate(headers, start=1):
+        if isinstance(h, str):
+            low = h.strip().lower()
+            if "date and time" in low:
+                dt_col = i
+            elif low == "date":
+                date_col = i
+            elif low == "time":
+                time_col = i
+
+    if not dt_col and not (date_col and time_col):
+        raise SystemExit("Need 'Date and Time' OR 'Date' + 'Time' in the header row.")
+
+    # ----------------------------
+    # Point detection (DL-labelled only)
+    # ----------------------------
+    dl_groups: Dict[int, Dict[str, List[Tuple[int, str]]]] = {}
+
+    for col_idx, h in enumerate(headers, start=1):
+        if not isinstance(h, str):
+            continue
+        dl = parse_dl_cell(dl_row_vals[col_idx - 1] if (col_idx - 1) < len(dl_row_vals) else None)
+        if dl is None:
+            continue
+
+        dl_groups.setdefault(dl, {'rh': [], 't': []})
+        if is_rh_header(h):
+            dl_groups[dl]['rh'].append((col_idx, h))
+        if is_t_header(h):
+            dl_groups[dl]['t'].append((col_idx, h))
+
+    chosen = []
+    for dl, grp in sorted(dl_groups.items()):
+        if not grp['rh'] or not grp['t']:
+            continue
+        rh_col, rh_hdr = sorted(grp['rh'], key=lambda x: (-score_rh(x[1]), x[0]))[0]
+        t_col, t_hdr   = sorted(grp['t'],  key=lambda x: (-score_t(x[1]),  x[0]))[0]
+        chosen.append({'dl': dl, 'rh_col': rh_col, 't_col': t_col, 'rh_hdr': rh_hdr, 't_hdr': t_hdr})
+
+    print("\n[SUMMARY] Valid points detected ONLY from DL labels:")
+    if not chosen:
+        print("  NONE (No DL-labelled RH/T pairs found). Will still write output file (Date/Time + NOTE).")
+    else:
+        for c in chosen:
+            print(f"  DL{c['dl']}: RH='{c['rh_hdr']}' | T='{c['t_hdr']}'")
+
+    # Debug: point selection
+    sel_csv = out_dir / f"{src.stem}_dl_point_selection.csv"
+    with open(sel_csv, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["DL", "RH_col", "RH_header", "T_col", "T_header"])
+        for c in chosen:
+            w.writerow([c['dl'], c['rh_col'], c['rh_hdr'], c['t_col'], c['t_hdr']])
+    print(f"[DEBUG] Wrote point selection: {sel_csv}")
+
+    # ----------------------------
+    # RD mapping + pressure extraction (precompute dts list ONCE per DL)
+    # ----------------------------
+    sheetnames = [s for s in wb.sheetnames if s != args.sheet]
+    dl_pressure: Dict[int, Dict[str, object]] = {}
+
+    map_csv = out_dir / f"{src.stem}_rd_sheet_mapping.csv"
+    with open(map_csv, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["DL", "RD_sheet", "header_row_used", "dt_col", "date_col", "time_col",
+                    "pressure_col", "pressure_unit", "keys"])
+
+        for c in chosen:
+            dl = c['dl']
+            rd_sheet = match_rd_sheet(sheetnames, dl)
+            if not rd_sheet:
+                dl_pressure[dl] = {"map": {}, "keys": [], "dts": [], "unit": "", "first": None}
+                w.writerow([dl, "", "", "", "", "", "F", "", 0])
+                print(f"[WARN] DL{dl}: No RD sheet matched (sheet name must include 'RD-DL{dl}').")
+                continue
+
+            sws = wb[rd_sheet]
+            header_row = autodetect_rd_header_row(sws, 60) or 7
+            hdrs = list(next(sws.iter_rows(min_row=header_row, max_row=header_row, values_only=True)))
+
+            dt_col2 = date_col2 = time_col2 = None
+            for j, hh in enumerate(hdrs, start=1):
+                if isinstance(hh, str):
+                    low = hh.strip().lower()
+                    if "date and time" in low:
+                        dt_col2 = j
+                    elif low == "date":
+                        date_col2 = j
+                    elif low == "time":
+                        time_col2 = j
+
+            pres_col = 6  # column F
+            pres_header = hdrs[pres_col - 1] if (pres_col - 1) < len(hdrs) else ""
+            unit = detect_pressure_unit(str(pres_header))
+
+            pmap: Dict[str, float] = {}
+            for row in sws.iter_rows(min_row=header_row + 1, values_only=True):
+                if dt_col2:
+                    dtv = to_datetime(row[dt_col2 - 1] if (dt_col2 - 1) < len(row) else None)
+                else:
+                    dv = to_datetime(row[date_col2 - 1] if date_col2 and (date_col2 - 1) < len(row) else None) if date_col2 else None
+                    tv = to_datetime(row[time_col2 - 1] if time_col2 and (time_col2 - 1) < len(row) else None) if time_col2 else None
+                    if dv and tv:
+                        dtv = datetime.datetime(dv.year, dv.month, dv.day, tv.hour, tv.minute, tv.second)
+                    else:
+                        dtv = dv or tv
+
+                key = dt_key_minute(dtv)
+                if not key:
+                    continue
+
+                raw_p = row[pres_col - 1] if (pres_col - 1) < len(row) else None
+                kpa = convert_pressure_to_kpa(raw_p, unit) if raw_p is not None else None
+                if kpa is not None:
+                    pmap[key] = kpa
+
+            keys_sorted = sorted(pmap.keys())
+            dts_sorted = [parse_key_to_dt(k) for k in keys_sorted]  # <--- PRECOMPUTE ONCE
+            first_key = keys_sorted[0] if keys_sorted else None
+
+            dl_pressure[dl] = {"map": pmap, "keys": keys_sorted, "dts": dts_sorted, "unit": unit, "first": first_key}
+            w.writerow([dl, rd_sheet, header_row, dt_col2 or "", date_col2 or "", time_col2 or "",
+                        "F", unit, len(pmap)])
+            print(f"[INFO] DL{dl}: RD='{rd_sheet}', header_row={header_row}, P=colF ({unit} -> kPa), keys={len(pmap)}")
+
+    print(f"[DEBUG] Wrote RD mapping: {map_csv}")
+
+    # ----------------------------
+    # Output workbook
+    # ----------------------------
+    wb_out = Workbook(write_only=True)
+    ws_out = wb_out.create_sheet("psychro_processor")
+
+    out_header = ["Date", "Time", "Date and Time"]
+    if not chosen:
+        out_header += ["NOTE"]
+    else:
+        for c in chosen:
+            dl = c['dl']
+            out_header += [
+                f"DL{dl} RH%",
+                f"DL{dl} T",
+                f"DL{dl} P (kPa)",
+                f"DL{dl} W",
+                f"DL{dl} h",
+                f"DL{dl} Tdp",
+                f"DL{dl} rho",
+            ]
+    ws_out.append(out_header)
+
+    def L(n): return get_column_letter(n)
+
+    point_cols = []
+    cursor = 4
+    if chosen:
+        for c in chosen:
+            point_cols.append({
+                "dl": c["dl"],
+                "RH_src": c["rh_col"],
+                "T_src": c["t_col"],
+                "RH_out": cursor,
+                "T_out": cursor + 1,
+                "P_out": cursor + 2,
+                "W_out": cursor + 3,
+                "h_out": cursor + 4,
+                "Tdp_out": cursor + 5,
+                "rho_out": cursor + 6,
+            })
+            cursor += 7
+
+    rows_written = 0
+    for ridx, row in enumerate(ws.iter_rows(min_row=args.header_row + 1, values_only=True), start=2):
+        # datetime
+        if dt_col:
+            dt_val = to_datetime(row[dt_col - 1] if (dt_col - 1) < len(row) else None)
+        else:
+            dv = to_datetime(row[date_col - 1] if date_col and (date_col - 1) < len(row) else None) if date_col else None
+            tv = to_datetime(row[time_col - 1] if time_col and (time_col - 1) < len(row) else None) if time_col else None
+            if dv and tv:
+                dt_val = datetime.datetime(dv.year, dv.month, dv.day, tv.hour, tv.minute, tv.second)
+            else:
+                dt_val = dv or tv
+
+        date_cell = dt_val.date() if isinstance(dt_val, datetime.datetime) else (row[date_col - 1] if date_col else None)
+        time_cell = row[time_col - 1] if time_col else (dt_val.time() if isinstance(dt_val, datetime.datetime) else None)
+
+        out_row = [date_cell, time_cell, dt_val]
+
+        if not chosen:
+            out_row += ["No DL-labelled RH/T pairs detected in dl_row. Fill row 6 with 'DL xx' above BOTH RH and T columns."]
+        else:
+            for pc in point_cols:
+                rh_val = row[pc["RH_src"] - 1] if (pc["RH_src"] - 1) < len(row) else None
+                t_val  = row[pc["T_src"] - 1]  if (pc["T_src"] - 1)  < len(row) else None
+
+                dlp = dl_pressure.get(pc["dl"], None)
+                p_val = None
+                if dlp is not None:
+                    p_val = find_pressure_for_time_fast(
+                        dlp["map"], dlp["keys"], dlp["dts"], dt_val, args.press_tolerance_min
+                    )
+
+                out_row += [rh_val, t_val, (p_val if p_val is not None else "")]
+
+                RH = f"{L(pc['RH_out'])}{ridx}"
+                T  = f"{L(pc['T_out'])}{ridx}"
+                P  = f"{L(pc['P_out'])}{ridx}"
+
+                RHn = (
+                    f'IF({RH}="","",'
+                    f'IF(ISNUMBER({RH}),'
+                        f'IF({RH}>1,{RH}/100,{RH}),'
+                        f'IF(RIGHT({RH},1)="%",VALUE(LEFT({RH},LEN({RH})-1))/100,VALUE({RH})/100)'
+                    f'))'
+                )
+
+                Psat  = f'(0.61078*EXP((17.2694*{T})/({T}+237.29)))'   # kPa
+                Pv    = f'({RHn}*{Psat})'
+                Wf    = f'(0.62198*{Pv}/({P}-{Pv}))'
+                gamma = f'(LN({RHn}) + (17.625*{T})/(243.04+{T}))'
+                guard = f'IF(OR({T}="",{RH}="",{P}="",{RHn}=""),"",'
+
+                out_row += [
+                    f'={guard}{Wf})',                                         # W
+                    f'={guard}1.006*{T} + {Wf}*(2501 + 1.805*{T}))',          # h
+                    f'={guard}(243.04*{gamma})/(17.625 - {gamma}))',          # Tdp
+                    f'={guard}1/(0.287042*(1+1.6078*{Wf})*({T}+273.15)/{P}))' # rho
+                ]
+
+        ws_out.append(out_row)
+        rows_written += 1
+        if rows_written % max(1, args.progress_every) == 0:
+            print(f"... {rows_written} rows processed")
+            sys.stdout.flush()
+
+    out_path = out_dir / f"{src.stem}_psychro_per_point.xlsx"
+    saved = safe_save_workbook(wb_out, out_path)
+    print("\nOK")
+    print(f"Output written to: {saved}")
+
+
+if __name__ == "__main__":
+    main()
