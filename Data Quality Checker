@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 
 
-# ---------- helpers ----------
+
 def excel_col_to_index(col_letters: str) -> int:
     col_letters = col_letters.strip().upper()
     n = 0
@@ -42,7 +42,7 @@ def safe_slug(s: str) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "_", str(s)).strip("_")
 
 
-# ---------- core logic: flatline + fluctuation buckets ----------
+
 def flatline_mask_and_pct(x: pd.Series, window: int = 15):
     """
     Flatline = signal stuck (very small changes) for most of a rolling window.
@@ -65,7 +65,7 @@ def flatline_mask_and_pct(x: pd.Series, window: int = 15):
 
     sv = s[valid]
 
-    # Tolerance = smallest meaningful change (robust)
+    # Tolerance = smallest meaningful change 
     mad_step = float(sv.diff().abs().median(skipna=True))
     iqr = float(sv.quantile(0.75) - sv.quantile(0.25))
     medabs = float(np.nanmedian(np.abs(sv)))
@@ -75,7 +75,7 @@ def flatline_mask_and_pct(x: pd.Series, window: int = 15):
     stuck = sv.diff().abs() < tol
     run = stuck.rolling(window, min_periods=window).mean() >= 0.9
 
-    # exclude near-zero constant segments
+    #  near-zero constant segments
     non_zero = sv.abs() > (10 * tol)
     run = run & non_zero
 
@@ -125,7 +125,7 @@ def fluctuation_masks_and_pcts(x: pd.Series, flat_mask: pd.Series, roll: int = 2
     return up, dn, spike, up_pct, dn_pct, spike_pct
 
 
-# ---------- main ----------
+#  main 
 def main():
     ap = argparse.ArgumentParser(
         description="Universal DQ scanner for Consolidated sheets (worst-only Excel output)"
@@ -169,7 +169,7 @@ def main():
     df.columns = headers
     df = df.dropna(how="all", axis=1)
 
-    # Best-effort timestamp (optional)
+    #  timestamp 
     ts_col = None
     for c in df.columns:
         cl = str(c).lower()
@@ -202,7 +202,7 @@ def main():
             })
             continue
 
-        # --- FULL-length masks (no dropna) ---
+        # FULL-length masks 
         miss_pct = float(s_num.isna().mean() * 100.0)
 
         flat_mask, flat_pct = flatline_mask_and_pct(s_num, window=args.flat_window)
@@ -235,7 +235,7 @@ def main():
 
     rep = pd.DataFrame(rows)
 
-    # 5) Write ONLY worst report to ONE Excel file
+   
     base = os.path.splitext(os.path.basename(args.file))[0].replace(" ", "_").replace("&", "and")
     tag = args.suffix
 
